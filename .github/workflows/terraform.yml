@@ -1,0 +1,57 @@
+name: terraform-plan
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  AWS_REGION: us-east-1
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+      - run: terraform fmt -check -recursive
+      - run: terraform init -backend=false
+      - run: terraform validate
+
+  plan:
+    needs: validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Placeholder inputs
+        run: |
+          ssh-keygen -t ed25519 -N "" -f ci_key -q
+          echo "TF_VAR_ssh_public_key=$(cat ci_key.pub)" >> "$GITHUB_ENV"
+          echo "TF_VAR_admin_cidr=203.0.113.10/32" >> "$GITHUB_ENV"
+
+      - run: terraform init -backend=false
+
+      - name: Terraform plan
+        run: terraform plan -no-color -input=false -out=tfplan | tee plan.txt
+
+      - name: Show plan in the run summary
+        if: always()
+        run: |
+          {
+            echo '## Terraform plan'
+            echo '```'
+            tail -n 40 plan.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
