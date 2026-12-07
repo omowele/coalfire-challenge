@@ -68,6 +68,10 @@ jobs:
         env:
           PLAN_PASSPHRASE: ${{ secrets.PLAN_PASSPHRASE }}
         run: |
+          if [ -z "$PLAN_PASSPHRASE" ]; then
+            echo '::error::Set the PLAN_PASSPHRASE repository secret'
+            exit 1
+          fi
           tar -cz tfplan .terraform.lock.hcl |
             openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:PLAN_PASSPHRASE -out tfplan.enc
 
