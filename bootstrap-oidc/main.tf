@@ -19,16 +19,15 @@ variable "region" {
   default = "us-east-1"
 }
 
-variable "github_repo" {
-  description = "owner/name of the repository allowed to assume the role"
-  type        = string
-  default     = "omowele/coalfire-sre-challenge"
-}
-
-variable "github_repo_immutable" {
-  description = "Immutable-ID form of the repo in the OIDC sub claim (owner@id/name@id); GitHub uses it when immutable subjects are on"
-  type        = string
-  default     = "omowele@93288411/coalfire-sre-challenge@1485402670"
+variable "github_repos" {
+  description = "Repositories allowed to assume the role, as they appear in the OIDC sub claim: owner/name, plus owner@id/name@id when immutable subjects are on"
+  type        = list(string)
+  default = [
+    "omowele/coalfire-challenge",
+    "omowele@93288411/coalfire-challenge@1486575059",
+    "omowele/coalfire-sre-challenge",
+    "omowele@93288411/coalfire-sre-challenge@1485402670",
+  ]
 }
 
 variable "role_name" {
@@ -58,7 +57,7 @@ data "aws_iam_policy_document" "trust" {
     condition {
       test     = "StringLike"
       variable = "token.actions.githubusercontent.com:sub"
-      values   = ["repo:${var.github_repo}:*", "repo:${var.github_repo_immutable}:*"]
+      values   = [for repo in var.github_repos : "repo:${repo}:*"]
     }
   }
 }

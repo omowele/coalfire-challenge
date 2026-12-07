@@ -44,10 +44,11 @@ jobs:
       - run: terraform init -backend=false
 
       - name: Terraform plan
+        shell: bash # enables pipefail, so a failed plan is not hidden by tee
         run: terraform plan -no-color -input=false -out=tfplan | tee plan.txt
 
       - name: Show plan in the run summary
-        if: always()
+        if: always() && hashFiles('plan.txt') != ''
         run: |
           {
             echo '## Terraform plan'
