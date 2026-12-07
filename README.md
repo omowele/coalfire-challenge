@@ -52,16 +52,16 @@ flowchart TB
 | `monitoring.tf` | SNS topic and CloudWatch alarms |
 | `variables.tf`, `outputs.tf` | Inputs and outputs |
 | `scripts/user_data.sh` | Installs Apache |
-| `bootstrap-oidc/` | One-time OIDC provider and read-only role for the pipeline |
-| `.github/workflows/terraform.yml` | `fmt`, `validate` and `terraform plan` (never applies) |
+| `bootstrap-oidc/` | One-time OIDC provider, plan and apply roles, and state bucket |
+| `.github/workflows/terraform.yml` | `fmt`, `validate`, `plan`, and an approval-gated `apply` |
 
 ## Deployment instructions
 
-Requires Terraform 1.5 or newer, the AWS CLI with credentials, and an SSH key pair.
+Requires Terraform 1.10 or newer, the AWS CLI with credentials, an SSH key pair, and the state bucket from the one-time setup under Pipeline.
 
 ```
 cp terraform.tfvars.example terraform.tfvars   # set admin_cidr, ssh_public_key, alarm_email
-terraform init
+terraform init -backend-config="bucket=<state_bucket>"
 terraform plan -out tfplan
 terraform apply tfplan
 ```
@@ -79,14 +79,28 @@ ssh ec2-user@<app instance private IP>                      # from the managemen
 
 ### Pipeline
 
-On every push to `main` and every pull request, GitHub Actions runs `fmt`, `validate` and `terraform plan`, and shows the plan in the run summary. The job signs in with OIDC, so no access keys are stored. One-time setup:
+Pull requests run `fmt`, `validate` and `plan`. A push to `main` (or a manual run on `main`) also queues `apply`, which waits for a reviewer to approve the `production` environment and then applies the exact plan shown in the run. The jobs sign in with OIDC, so no access keys are stored. The plan job uses a read-only role; the apply role can only be assumed from `production`.
+
+One-time setup:
 
 ```
 cd bootstrap-oidc
 terraform init
-terraform apply          # prints role_arn
-gh variable set AWS_ROLE_ARN --body "<role_arn>"
+terraform apply          # prints role_arn, apply_role_arn, state_bucket
 ```
+
+1. In GitHub, create the `production` environment (Settings > Environments), add a required reviewer, and limit deployment branches to `main`.
+2. Add the settings below.
+
+| Name | Type | Value |
+|---|---|---|
+| `AWS_ROLE_ARN` | repository variable | `role_arn` |
+| `TF_STATE_BUCKET` | repository variable | `state_bucket` |
+| `SSH_PUBLIC_KEY` | repository variable | your public key |
+| `AWS_APPLY_ROLE_ARN` | `production` environment variable | `apply_role_arn` |
+| `ADMIN_CIDR` | repository secret | your IP, e.g. `x.x.x.x/32` |
+| `ALARM_EMAIL` | repository secret | alert address (optional) |
+| `PLAN_PASSPHRASE` | repository secret | any long random string |
 
 ## Design decisions and assumptions
 
@@ -98,7 +112,7 @@ gh variable set AWS_ROLE_ARN --body "<role_arn>"
 - **Instances.** Amazon Linux 2023, `t2.micro` as required, region `us-east-1`.
 - **SSH.** Agent forwarding means no private key is stored on the management host. Session Manager also works because the instances have an SSM role.
 - **HTTP only.** There is no domain or certificate, so the listener is port 80. HTTPS is the first item in the improvement plan.
-- **State is local.** Remote state is in the improvement plan.
+- **Remote state.** State is in a versioned S3 bucket with lock-file locking.
 
 ## Operational analysis
 
@@ -108,7 +122,7 @@ gh variable set AWS_ROLE_ARN --body "<role_arn>"
 - Outbound traffic from the web tier is limited to ports 80 and 443 but not to specific destinations.
 - No GuardDuty, CloudTrail, Config or VPC flow logs are configured in this stack.
 - No application log shipping or memory metrics.
-- Terraform state is local by default (it may hold sensitive values and has no locking).
+- Terraform state is in S3 without cross-region replication.
 - The ALB and the management host share the public subnets.
 
 ### Availability issues
@@ -127,14 +141,14 @@ gh variable set AWS_ROLE_ARN --body "<role_arn>"
 - Alarms notify only if `alarm_email` is set and confirmed.
 - No automated backups or AMI pipeline. The web tier is stateless, so recovery means redeploying, but the management host has no restore path other than re-creating it.
 - No patching strategy. Instances only get updates when they are replaced.
-- State locking and a plan-review gate before apply are not in place.
+- No drift detection between applies.
 
 ## Improvement plan (priority order)
 
 | # | Change | Area | Why this order |
 |---|---|---|---|
 | 1 | HTTPS on the ALB (ACM certificate, 80 to 443 redirect) and a WAF | Security | Traffic is clear text; high impact, low effort. |
-| 2 | Remote state with locking, and a plan-review gate before apply | Maintainability | Protects the source of truth before others work on it |
+| 2 | State bucket replication and scheduled drift detection | Maintainability | Protects the source of truth before others work on it |
 | 3 | Replace the SSH jump host with Session Manager | Security and cost | Removes the only internet-facing login surface |
 | 4 | GuardDuty, CloudTrail and VPC flow logs | Security | Detection and audit coverage |
 | 5 | Pre-built AMI (Packer) with Apache baked in, plus instance refresh for patching | Resilience | Faster, repeatable scale-out, and removes a runtime dependency on public mirrors |

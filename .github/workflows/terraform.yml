@@ -1,4 +1,4 @@
-name: terraform-plan
+name: terraform
 
 on:
   push:
@@ -12,6 +12,7 @@ permissions:
 
 env:
   AWS_REGION: us-east-1
+  TF_VERSION: 1.17.0
 
 jobs:
   validate:
@@ -19,6 +20,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
       - run: terraform fmt -check -recursive
       - run: terraform init -backend=false
       - run: terraform validate
@@ -26,26 +29,27 @@ jobs:
   plan:
     needs: validate
     runs-on: ubuntu-latest
+    env:
+      TF_VAR_admin_cidr: ${{ secrets.ADMIN_CIDR }}
+      TF_VAR_alarm_email: ${{ secrets.ALARM_EMAIL }}
+      TF_VAR_ssh_public_key: ${{ vars.SSH_PUBLIC_KEY }}
     steps:
       - uses: actions/checkout@v4
       - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
 
       - uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
-      - name: Placeholder inputs
-        run: |
-          ssh-keygen -t ed25519 -N "" -f ci_key -q
-          echo "TF_VAR_ssh_public_key=$(cat ci_key.pub)" >> "$GITHUB_ENV"
-          echo "TF_VAR_admin_cidr=203.0.113.10/32" >> "$GITHUB_ENV"
+      - run: terraform init -input=false -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}"
 
-      - run: terraform init -backend=false
-
+      # -lock=false: the plan role is read-only and cannot write the lock file
       - name: Terraform plan
         shell: bash # enables pipefail, so a failed plan is not hidden by tee
-        run: terraform plan -no-color -input=false -out=tfplan | tee plan.txt
+        run: terraform plan -no-color -input=false -lock=false -out=tfplan | tee plan.txt
 
       - name: Show plan in the run summary
         if: always() && hashFiles('plan.txt') != ''
@@ -56,3 +60,55 @@ jobs:
             tail -n 40 plan.txt
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+      # The repo is public and a plan file holds variable values, so encrypt it
+      - name: Encrypt the plan
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          PLAN_PASSPHRASE: ${{ secrets.PLAN_PASSPHRASE }}
+        run: |
+          tar -cz tfplan .terraform.lock.hcl |
+            openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:PLAN_PASSPHRASE -out tfplan.enc
+
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        with:
+          name: tfplan
+          path: tfplan.enc
+          retention-days: 1
+
+  apply:
+    needs: plan
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production # waits here for a required reviewer
+    concurrency:
+      group: terraform-apply
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_APPLY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: tfplan
+
+      - name: Decrypt the plan
+        shell: bash
+        env:
+          PLAN_PASSPHRASE: ${{ secrets.PLAN_PASSPHRASE }}
+        run: |
+          openssl enc -d -aes-256-cbc -pbkdf2 -pass env:PLAN_PASSPHRASE -in tfplan.enc | tar -xz
+
+      - run: terraform init -input=false -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}"
+
+      - name: Apply the approved plan
+        run: terraform apply -no-color -input=false tfplan
